@@ -19,6 +19,7 @@ import pydicom
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 import timm
 from albumentations.pytorch import ToTensorV2
 from sklearn.metrics import roc_auc_score
@@ -36,7 +37,7 @@ class CFG:
     use_windowing = True
 
     # Training
-    batch_size = 8
+    batch_size = 4
     learning_rate = 1e-4
     weight_decay = 1e-5
     num_epochs = 100
@@ -57,8 +58,8 @@ class CFG:
     focal_loss_alpha = 0.25
     focal_loss_gamma = 2.0
 
-    # Paths — update these to point at your local data
-    data_dir = "."
+    # Paths
+    data_dir = "data"
     series_dir = "series"
     segmentation_dir = "segmentations"
 
@@ -282,13 +283,16 @@ def _get_train_transforms():
     return A.Compose(
         [
             A.HorizontalFlip(p=0.5),
-            A.ShiftScaleRotate(
-                shift_limit=0.05, scale_limit=0.05, rotate_limit=10, p=0.5
+            A.Affine(
+                translate_percent={"x": (-0.05, 0.05), "y": (-0.05, 0.05)},
+                scale=(0.95, 1.05),
+                rotate=(-10, 10),
+                p=0.5,
             ),
             A.RandomBrightnessContrast(
                 brightness_limit=0.1, contrast_limit=0.1, p=0.3
             ),
-            A.GaussNoise(var_limit=(5, 25), p=0.2),
+            A.GaussNoise(std_range=(0.02, 0.1), p=0.2),
             A.Normalize(mean=[0.485], std=[0.229]),
             ToTensorV2(),
         ],
@@ -377,15 +381,17 @@ class AneurysmDataset(Dataset):
             )
             transformed = self.transforms(image=volume[s], seg=seg_in)
             aug_slices.append(transformed["image"])            # (1, H, W) tensor
-            aug_seg_slices.append(
-                torch.tensor(transformed["seg"], dtype=torch.float32)
-            )
+            seg_out = transformed["seg"]
+            if isinstance(seg_out, torch.Tensor):
+                aug_seg_slices.append(seg_out.detach().clone().float())
+            else:
+                aug_seg_slices.append(torch.as_tensor(seg_out, dtype=torch.float32))
 
         volume_t = torch.stack(aug_slices)                     # (S, 1, H, W)
         seg_t = torch.stack(aug_seg_slices)                    # (S, H, W)
 
         # Labels
-        labels = torch.tensor(row[LABEL_COLS].values.astype(np.float32))
+        labels = torch.as_tensor(row[LABEL_COLS].values.astype(np.float32))
 
         # Metadata vector: [age_norm, sex, CTA, MRA, MRI, num_loc_norm]
         try:
@@ -513,11 +519,14 @@ class MultiModalAneurysmModel(nn.Module):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 nn.init.constant_(m.bias, 0)
 
+    def _backbone_forward(self, slices):
+        """Wrapper for gradient checkpointing."""
+        return self.backbone_2d(slices)
+
     def forward(self, volume, metadata, segmentation=None):
         batch_size, num_slices = volume.shape[:2]
 
-        # Reshape for a single batched backbone forward pass
-        # volume: (B, S, 1, H, W) -> (B*S, C_in, H, W)
+        # Build (B*S, C_in, H, W) input
         slices = volume.view(batch_size * num_slices, *volume.shape[2:])
 
         if self.use_segmentation and segmentation is not None:
@@ -531,7 +540,18 @@ class MultiModalAneurysmModel(nn.Module):
             )
             slices = torch.cat([slices, zeros], dim=1)
 
-        features_2d = self.backbone_2d(slices)  # (B*S, C_feat, h, w)
+        # Process in chunks to avoid OOM (each chunk = 16 slices)
+        chunk_size = 16
+        feat_chunks = []
+        for i in range(0, slices.shape[0], chunk_size):
+            chunk = slices[i : i + chunk_size]
+            if self.training:
+                feat = grad_checkpoint(self._backbone_forward, chunk, use_reentrant=False)
+            else:
+                feat = self._backbone_forward(chunk)
+            feat_chunks.append(feat)
+
+        features_2d = torch.cat(feat_chunks, dim=0)  # (B*S, C_feat, h, w)
         C, h, w = features_2d.shape[1:]
         features_3d = features_2d.view(batch_size, num_slices, C, h, w)
         features_3d = features_3d.permute(0, 2, 1, 3, 4)  # (B, C, S, h, w)
