@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
+from torch.amp import autocast, GradScaler
 import timm
 from albumentations.pytorch import ToTensorV2
 from sklearn.metrics import roc_auc_score
@@ -37,7 +38,7 @@ class CFG:
     use_windowing = True
 
     # Training
-    batch_size = 4
+    batch_size = 8
     learning_rate = 1e-4
     weight_decay = 1e-5
     num_epochs = 100
@@ -540,8 +541,8 @@ class MultiModalAneurysmModel(nn.Module):
             )
             slices = torch.cat([slices, zeros], dim=1)
 
-        # Process in chunks to avoid OOM (each chunk = 16 slices)
-        chunk_size = 16
+        # Process in chunks to limit peak memory
+        chunk_size = 32
         feat_chunks = []
         for i in range(0, slices.shape[0], chunk_size):
             chunk = slices[i : i + chunk_size]
@@ -615,6 +616,9 @@ class Trainer:
             self.optimizer, T_0=10, T_mult=2, eta_min=1e-6
         )
 
+        self.use_amp = device.type == "cuda"
+        self.scaler = GradScaler("cuda", enabled=self.use_amp)
+
         self.train_losses: list[float] = []
         self.val_losses: list[float] = []
         self.val_aucs: list[float] = []
@@ -636,15 +640,19 @@ class Trainer:
                 seg = seg.to(self.device)
 
             self.optimizer.zero_grad()
-            outputs = self.model(volume, metadata, seg)
 
-            loss = (
-                0.7 * self.focal_loss(outputs, labels)
-                + 0.3 * self.bce_loss(outputs, labels)
-            )
-            loss.backward()
+            with autocast("cuda", enabled=self.use_amp):
+                outputs = self.model(volume, metadata, seg)
+                loss = (
+                    0.7 * self.focal_loss(outputs, labels)
+                    + 0.3 * self.bce_loss(outputs, labels)
+                )
+
+            self.scaler.scale(loss).backward()
+            self.scaler.unscale_(self.optimizer)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            self.optimizer.step()
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
 
             total_loss += loss.item()
             if batch_idx % 10 == 0:
@@ -666,13 +674,14 @@ class Trainer:
             if seg is not None:
                 seg = seg.to(self.device)
 
-            outputs = self.model(volume, metadata, seg)
-            loss = (
-                0.7 * self.focal_loss(outputs, labels)
-                + 0.3 * self.bce_loss(outputs, labels)
-            )
+            with autocast("cuda", enabled=self.use_amp):
+                outputs = self.model(volume, metadata, seg)
+                loss = (
+                    0.7 * self.focal_loss(outputs, labels)
+                    + 0.3 * self.bce_loss(outputs, labels)
+                )
             total_loss += loss.item()
-            all_preds.append(torch.sigmoid(outputs).cpu())
+            all_preds.append(torch.sigmoid(outputs.float()).cpu())
             all_labels.append(labels.cpu())
 
         avg_loss = total_loss / len(self.val_loader)
@@ -823,6 +832,10 @@ def main():
         total_p = sum(p.numel() for p in model.parameters())
         train_p = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(f"Parameters: {total_p:,} (trainable: {train_p:,})")
+
+        if device.type == "cuda":
+            model = torch.compile(model)
+            print("Model compiled with torch.compile")
 
         trainer = Trainer(
             model, train_loader, val_loader, device, modality,
