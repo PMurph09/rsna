@@ -101,10 +101,7 @@ rsna/
   train.py                        # Training script (run locally)
   inference.ipynb                 # Inference notebook (Kaggle submission)
   requirements.txt                # Python dependencies
-  training_history_cta.json       # Training metrics per epoch
-  training_history_mra.json
-  training_history_mri t2.json
-  training_history_mri t1post.json
+  training_history.json           # Training metrics
 ```
 
 ## Installation
