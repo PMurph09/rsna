@@ -8,4 +8,5 @@ numpy>=1.24
 pandas>=2.0
 pydicom>=2.4
 scikit-learn>=1.2
-kaggle
+polars>=0.20
+# kaggle-evaluation: only available in Kaggle notebook runtime (not installable locally)
