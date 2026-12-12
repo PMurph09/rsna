@@ -1,16 +1,15 @@
-# RSNA Intracranial Aneurysm Detection — pipeline v2
+# RSNA 2025 Intracranial Aneurysm Detection
 
-Detects and localizes intracranial aneurysms (13 locations + presence) from CTA, MRA and MRI series in the
-RSNA-ICA v2.0 release. This repository implements
-[the v2 implementation plan](docs/RSNA_Aneurysm_Pipeline_v2_Implementation_Plan.md): v1's architecture, fed with
-correct DICOM geometry and only the inputs the test set provides, sized for one RTX 4090.
+Multi-modal deep learning pipeline for detecting and localizing intracranial aneurysms across 13 anatomical locations from 3D medical imaging (CTA, MRA, MRI T2, MRI T1post).
+
+Built for the [RSNA 2025 Intracranial Aneurysm Detection](https://www.kaggle.com/competitions/rsna-intracranial-aneurysm-detection) Kaggle competition optimized for one RTX 4090.
 
 ```
 correct geometry → fixed physical crop around the Circle of Willis → 2.5D slices through one 2D backbone
 → 3D aggregation → 14 scores, with auxiliary vessel and aneurysm heads trained at ¼ resolution
 ```
 
-![v2 architecture](figures/architecture.png)
+![architecture](figures/architecture.png)
 
 ## Data
 
@@ -77,12 +76,12 @@ ones.
 (23% in the training pool), and it is an ensemble, so the out-of-fold 0.759 is the better estimate for data with
 the training pool's mix of aneurysm sizes.
 
-### How v2 got there (fold 0, same split throughout)
+### Iteration (fold 0, same split throughout)
 
 | change | fold-0 score |
 | --- | --- |
-| v1 with fixes | 0.601 |
-| v2 as planned | 0.623 |
+| v1 | 0.601 |
+| v2 | 0.623 |
 | + CT intensity fix, frozen backbone BatchNorm | 0.642 |
 | + CenterNet heatmap loss, presence read from the heatmap | 0.763 |
 
@@ -129,7 +128,6 @@ The diagnostics behind each step (scripts in `work/diag/`; superseded runs in `a
 ```
 README.md, Makefile, requirements.txt
 docs/
-  RSNA_Aneurysm_Pipeline_v2_Implementation_Plan.md   the plan this repository implements
   v1_training_history.json                           curves of the original v1 run (for one figure)
 aneurysm/          the library (map below)
 scripts/           command-line entry points, one per Makefile step
