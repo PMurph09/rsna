@@ -1,163 +1,171 @@
-# RSNA 2024 Intracranial Aneurysm Detection
+# RSNA Intracranial Aneurysm Detection — pipeline v2
 
-Multi-modal deep learning pipeline for detecting and localizing intracranial aneurysms across 13 anatomical locations from 3D medical imaging (CTA, MRA, MRI T2, MRI T1post).
-
-Built for the [RSNA 2024 Intracranial Aneurysm Detection](https://www.kaggle.com/competitions/rsna-intracranial-aneurysm-detection) Kaggle competition.
-
-## Solution Overview
-
-Four modality-specific specialist models (CTA, MRA, MRI T2, MRI T1post), each using a 2D pretrained backbone for per-slice feature extraction followed by 3D convolutional aggregation with channel attention. At inference time, each test series is routed to the appropriate specialist based on the DICOM `Modality` tag.
-
-### Key Elements
-
-- **Stage 1: DICOM Preprocessing** — Slices sorted by `ImagePositionPatient` z-coordinate, with modality-appropriate normalization (HU windowing for CT/CTA, percentile-based for MRI/MRA). Volumes resampled to a fixed 32 slices at 224x224 resolution.
-
-- **Stage 2: Modality-Specific Training** — Each imaging modality gets a dedicated model with a tailored backbone, trained independently with stratified train/val splits preserving class balance.
-
-- **Multi-task Classification** — 14 simultaneous binary predictions (13 anatomical locations + overall aneurysm presence) using combined focal loss (0.7) + class-weighted BCE loss (0.3) to handle severe label imbalance (0.9%–8.4% positive rates per location).
-
-### Architecture
+Detects and localizes intracranial aneurysms (13 locations + presence) from CTA, MRA and MRI series in the
+RSNA-ICA v2.0 release. This repository implements
+[the v2 implementation plan](docs/RSNA_Aneurysm_Pipeline_v2_Implementation_Plan.md): v1's architecture, fed with
+correct DICOM geometry and only the inputs the test set provides, sized for one RTX 4090.
 
 ```
-DICOM Series (variable slices)
-    |
-    v
-Slice Sampling (32 equidistant slices, 224x224)
-    |
-    v
-2D Backbone (EfficientNet-B2/B3 or ResNet-50, pretrained)
-    + optional vessel segmentation as 2nd input channel
-    |
-    v
-3D Conv Layers (BatchNorm + Squeeze-and-Excitation Attention)
-    |
-    v
-Adaptive Global Pooling
-    |
-    v
-Metadata MLP (age, sex, modality one-hot, localization count)
-    |
-    v
-Classifier Head -> 14 sigmoid outputs
+correct geometry → fixed physical crop around the Circle of Willis → 2.5D slices through one 2D backbone
+→ 3D aggregation → 14 scores, with auxiliary vessel and aneurysm heads trained at ¼ resolution
 ```
 
-### Training Details
+![v2 architecture](figures/architecture.png)
 
-| Setting | Value |
-|---------|-------|
-| Optimizer | AdamW (lr=1e-4, weight_decay=1e-5) |
-| Scheduler | Cosine annealing with warm restarts (T_0=10, T_mult=2) |
-| Loss | 0.7 * Focal Loss (alpha=0.25, gamma=2.0) + 0.3 * Weighted BCE |
-| Batch size | 4 |
-| Precision | Mixed (FP16 autocast + GradScaler) |
-| Gradient clipping | Max norm 1.0 |
-| Gradient checkpointing | Backbone forward pass in chunks of 32 |
-| Early stopping | Patience 15 epochs on validation AUC |
-| Augmentation | HorizontalFlip, Affine (shift/scale/rotate), RandomBrightnessContrast, GaussNoise |
-| Compilation | `torch.compile` for fused kernels |
+## Data
+
+The MIRA release, unpacked next to the repository (read-only; nothing is written into it):
+
+```
+rsna-2026-intracranial-aneurysm-detection/
+  dataset.csv                 one row per series (Kaggle's train.csv, renamed; adds PatientGroupID, Site_ID, ...)
+  dataset_localizers.csv      one row per aneurysm (coordinates, location, size_grade)
+  series/<SeriesInstanceUID>/*.dcm
+  segmentations/<uid>.nii     image volume       <uid>_cowseg.nii   vessel label map (178 series)
+```
+
+`aneurysm/data.py` is the only place that knows these names. Derived files go to `work/` (inventory, folds,
+v1's decoded inputs), `cache/`, `runs/` and `reports/`, all git-ignored.
+
+**Held-out test set.** The 695 post-challenge series (Site_ID SITE_19–SITE_21) get fold −1: they never train,
+never select a checkpoint, and are scored once at the end (`make holdout`). No patient has series on both sides.
+
+## Workflow
+
+Each step is one command (see `Makefile`; Python is `.venv/bin/python`).
+
+| Step | Command | Output |
+| --- | --- | --- |
+| Install | `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` | |
+| Tests (real series; need the release) | `make test` | |
+| Inventory every series | `make inventory` | `work/inventory.csv`, `figures/inventory.png` |
+| Grouped 5-fold split + holdout (once) | `make folds` | `work/folds.csv`, `figures/fold_balance.png` |
+| Phase 0 baseline: v1 with fixes | `make baseline` | `runs/v1_fixed/fold*/oof.csv` |
+| Rebuild the cache | `make cache` | `cache/<uid>/`, `crop_spec.json`, `checks.csv`, overlay PNGs, `figures/crop_fit.png` |
+| Measure the hardware budget | `make benchmark` | `reports/benchmark.json`, `figures/benchmark.png` |
+| Train a fold / all folds | `make train FOLD=0` / `make train-all` | `runs/v2_final/fold*/{best.pth,last.pth,oof.csv,history.json}` |
+| Score out-of-fold (v1 vs v2) | `make score` | `reports/v2_final/report.md` + figures |
+| Score the holdout once | `make holdout` | `reports/v2_final_holdout/report.md` |
+| Figures from real series | `make figures` | `figures/` |
+
+`make train` uses the configuration behind the results below (`TRAIN_FLAGS` in the `Makefile`: frozen backbone
+BatchNorm, CenterNet heatmap loss, heatmap readout, 15 epochs, patience 5). Ablations are flags on
+`scripts/train_fold.py` (`--image-size`, `--context 0`, `--no-seg`, `--no-heatmap`, `--pool avg`,
+`--ct-windows vessel soft wide`, `--val-tta none lr`, `--no-subtype`, `--hm-loss balanced`, `--readout classifier`);
+run each on the same folds and score them together with `scripts/evaluate.py --run name=glob ...`.
 
 ## Results
 
-### Validation AUC (per modality)
+Competition metric = 0.5 × presence AUC + 0.5 × mean of the 13 location AUCs. "Within-modality" presence AUC is
+computed inside one modality, so it cannot be earned by learning that modalities differ in positive rate; the
+pooled score can, and early models did exactly that.
 
-| Modality | Backbone | Train Samples | Val Samples | Best Val AUC | Epochs |
-|----------|----------|--------------|-------------|-------------|--------|
-| CTA | EfficientNet-B3 | 1,450 | 358 | 0.7896 | 25 |
-| MRA | EfficientNet-B2 | 1,002 | 250 | 0.8056 | 25 |
-| MRI T2 | ResNet-50 | 786 | 197 | 0.8754 | 25 |
-| MRI T1post | EfficientNet-B2 | 244 | 61 | 0.8481 | 25 |
+**Out-of-fold, 4,346 challenge-era series, 5 folds grouped by patient** (`reports/v2_final/report.md`):
 
-### Test Set Performance
+| model | score | presence AUC | mean location AUC | sens. @ 10% FPR | presence AUC within CTA / MRA / T2 / T1post |
+| --- | --- | --- | --- | --- | --- |
+| v1 with fixes (`scripts/train_v1_baseline.py`) | 0.589 | 0.595 | 0.583 | 0.21 | 0.55 / 0.48 / 0.48 / 0.50 |
+| **v2** (`runs/v2_final`) | **0.759** | **0.824** | **0.695** | **0.59** | **0.86 / 0.80 / 0.75 / 0.70** |
 
-_Pending submission results._
+Per fold, v2 scored 0.763 / 0.772 / 0.796 / 0.775 / 0.770 against v1's 0.599 / 0.631 / 0.556 / 0.606 / 0.624.
+Presence AUC is 0.85 for aneurysms ≥ 3 mm and 0.74 below 3 mm, and 0.83 on ≤ 2 mm slices against 0.77 on thicker
+ones.
 
-## Dataset
+**Held-out post-challenge sites SITE_19–21, scored once** (695 series; 5-fold ensemble with left/right TTA;
+`reports/v2_final_holdout/report.md`): **score 0.830**, presence AUC 0.912, mean location AUC 0.747, sensitivity
+0.78 at 10% FPR; within-modality presence AUC 0.94 / 0.86 / 0.90 / 0.88. Only 6% of holdout positives are < 3 mm
+(23% in the training pool), and it is an ensemble, so the out-of-fold 0.759 is the better estimate for data with
+the training pool's mix of aneurysm sizes.
 
-The competition provides 3D medical imaging series across multiple modalities:
+### How v2 got there (fold 0, same split throughout)
 
-| Modality | Series Count |
-|----------|-------------|
-| CTA | 1,808 |
-| MRA | 1,252 |
-| MRI T2 | 983 |
-| MRI T1post | 305 |
-| **Total** | **4,348** |
+| change | fold-0 score |
+| --- | --- |
+| v1 with fixes | 0.601 |
+| v2 as planned | 0.623 |
+| + CT intensity fix, frozen backbone BatchNorm | 0.642 |
+| + CenterNet heatmap loss, presence read from the heatmap | 0.763 |
 
-- **14 prediction targets:** 13 anatomical locations + overall aneurysm presence
-- **356 NIfTI vessel segmentation masks** as auxiliary training data
-- **1,863 series** with localization coordinate annotations
-- Highly imbalanced: individual location labels range from 0.9% to 8.4% positive rate
+The diagnostics behind each step (scripts in `work/diag/`; superseded runs in `archive/`):
 
-## Hardware Used
+- **CT stored in HU with a −1024 intercept** (462 CTAs, 22%; SITE_04/07/08/09/10/18): applying the tags again put
+  brain at about −980 HU, so the vessel window showed only bone. Detected from the physics (stored air near −1000
+  under a −1024 intercept is impossible) and decided once per series.
+- **BatchNorm.** Each backbone batch is 16 slices of one volume, so running statistics did not match training:
+  on a perfectly fitted batch, eval mode cut the heatmap at the aneurysm from 0.86 to 0.38. The backbone's
+  BatchNorm is now frozen at its ImageNet statistics (`--freeze-bn`).
+- **Heatmap loss.** Balanced BCE averaged the negatives over ~500k cells, so lighting up every vessel was a cheap
+  optimum: the model could not even memorize 64 training series (22% of aneurysms localized). The
+  penalty-reduced focal loss of CenterNet (`--hm-loss centernet`) charges full price for firing next to the
+  aneurysm; the same test then localized 91%, and full training localizes 65–69% of CTA/MRA validation
+  aneurysms within 10 mm (median error 2.5 mm).
+- **Readout.** The pooled classifier did not use what the heatmap learned (within-modality presence AUC ~0.57
+  against 0.77–0.83 from the heatmap peak). Presence is now the heatmap peak and each location probability is
+  scaled by it (`--readout heatmap`; `aneurysm.tta.readout_probs`), in validation, the holdout script and the
+  `Predictor`.
 
-- **GPU:** NVIDIA RTX 4090 (24GB VRAM)
-- **Training time:** ~25 epochs per modality, ~2-3 hours total
-- **Inference:** Kaggle T4 GPU environment
+## What the real data changed
 
-## Project Structure
+- **Labels and grouping.** `dataset.csv` / `dataset_localizers.csv` replace Kaggle's names. Folds are grouped by
+  `PatientGroupID` (2,821 patients in the 4,346 challenge-era series); the FrameOfReferenceUID proxy is gone.
+- **Vessel masks.** `segmentations/<uid>.nii` is the *image*; the labels are `<uid>_cowseg.nii`. The loader used
+  to pick the image.
+- **Enhanced MR (SITE_11, 322 series, one multi-frame file each).** Orientation and pixel spacing live only in
+  `SharedFunctionalGroupsSequence`, which the test allow-list strips. The test-mode loader recovers orientation
+  from the per-frame positions and uses 0.5 mm pixels; the inventory confirms both match the shared groups in all
+  322 files. Localizers on these files carry a 0-indexed frame `f`.
+- **Thick MRI T2 (5–7 mm).** Kept, with a warning, instead of being excluded: the test set has them too.
+- **Corrupt frames.** Some series contain blank (all-zero) slices or slices of ±16,000 "HU" noise, and stray
+  reformats of another orientation; those frames are dropped and recorded.
+- **CT stored in HU with a −1024 intercept** (462 CTAs): see Results; fixed in `dicom_io._rescale_is_bogus`.
+- **Vessel masks are placed by matching their own image.** Each `<uid>.nii` image is compared with the DICOM
+  volume: 111 of 177 masks match a voxel-grid transform exactly (correlation ≥ 0.99), 59 use the NIfTI affine and
+  7 are rejected. Localizers agree with the labelled artery in 129 of 136 checked series (113 of 143 before).
+- **One series without geometry** (a holdout Secondary Capture) cannot be preprocessed; it gets the inference
+  fallback (0.5) when the holdout is scored.
+
+## Layout
 
 ```
-rsna/
-  train.py                        # Training script (run locally)
-  inference.ipynb                 # Inference notebook (Kaggle submission)
-  requirements.txt                # Python dependencies
-  training_history_cta.json       # Training metrics per epoch
-  training_history_mra.json
-  training_history_mri t2.json
-  training_history_mri t1post.json
+README.md, Makefile, requirements.txt
+docs/
+  RSNA_Aneurysm_Pipeline_v2_Implementation_Plan.md   the plan this repository implements
+  v1_training_history.json                           curves of the original v1 run (for one figure)
+aneurysm/          the library (map below)
+scripts/           command-line entry points, one per Makefile step
+  inventory.py  make_folds.py  build_cache.py        data preparation
+  train_fold.py  train_v1_baseline.py                training: v2 (one fold) and the v1 baseline
+  evaluate.py  predict_holdout.py  predict.py        scoring and inference
+  benchmark.py  make_figures.py  _common.py          hardware budget, figures, shared helpers
+tests/             pytest on real series (test_phase0..3 follow the plan's phases)
+figures/           generated figures used in this README
+
+# generated, git-ignored
+cache/             one folder per series: cropped image, vessel mask, heatmap points, meta.json (+ crop_spec.json, checks.csv)
+work/              inventory.csv, folds.csv, crop_spec.json, v1_memo/ (v1's decoded inputs)
+  logs/            cache/ and train/ logs of the reported runs
+  diag/            diagnostic scripts and the overfit experiments (see work/diag/README.md)
+runs/              v1_fixed/ and v2_final/: per fold best.pth, last.pth, oof.csv, history.json; v2_final/holdout.csv
+reports/           v2_final/ (out-of-fold, v1 vs v2), v2_final_holdout/, v1_fixed/, benchmark.json
+archive/           superseded runs, reports, logs and the pre-fix CT cache (see archive/README.md; safe to delete)
 ```
 
-## Installation
+**`aneurysm/` by stage** (the module docstrings give the details):
 
-```bash
-git clone https://github.com/PMurph09/rsna.git
-cd rsna
-pip install -r requirements.txt
-```
+| stage | modules |
+| --- | --- |
+| release and splits | `data` (file names, labels, holdout), `splits` (grouped folds), `inventory`, `constants` |
+| reading DICOM | `dicom_io` (test-mode loader, rescale fixes), `geometry` (slice order, affines, reorientation) |
+| preprocessing | `preprocess` (series → cropped volume), `crop`, `normalize`, `segmentation`, `localizers` |
+| cache | `cache` (format, hashes), `checks` (per-series checks) |
+| training | `dataset` (2.5D inputs), `augment`, `model`, `losses`, `trainer` |
+| evaluation and inference | `metrics`, `tta` (TTA and the heatmap readout), `inference` (`Predictor`), `viz` |
 
-For CUDA-specific PyTorch (if not auto-detected):
-```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-```
+## Caveats to quote with any result
 
-## Training
-
-Place competition data in `data/` with the following structure:
-```
-data/
-  train.csv
-  train_localizers.csv
-  series/
-    <SeriesInstanceUID>/
-      *.dcm
-  segmentations/
-    <SeriesInstanceUID>.nii.gz
-```
-
-Run training:
-```bash
-python train.py
-```
-
-This trains specialist models for each modality sequentially. Outputs:
-- `best_model_*.pth` — model checkpoints (state_dict + optimizer + metrics)
-- `training_history_*.json` — per-epoch loss and AUC curves
-
-## Inference
-
-1. Upload `inference.ipynb` and the four `best_model_*.pth` checkpoints to Kaggle as a dataset
-2. Create a new Kaggle notebook, attach the model dataset and competition data
-3. Update `MODEL_PATHS` in the notebook to point to your uploaded checkpoint paths
-4. Run all cells — the notebook starts the evaluation server which receives test series one at a time and returns per-series predictions
-
-The predict function:
-- Reads the DICOM series and detects modality from tags
-- Routes to the appropriate specialist model
-- Returns probabilities for all 14 targets
-
-## Requirements
-
-- Python 3.10+
-- PyTorch 2.0+
-- CUDA-capable GPU
-- See `requirements.txt` for full dependency list
+- Some sites oversampled positives, so scores will not match real-world performance.
+- Checkpoints are selected on each fold's validation set, so per-fold scores are slightly optimistic; the pooled
+  out-of-fold and holdout scores are the ones to quote.
+- v1 (`scripts/train_v1_baseline.py`) is trained with bf16 autocast (fp16 overflowed to NaN on real data) and batch 2.
+- The 0.5 mm pixel-spacing fallback for multi-frame files without shared groups is exact for this release; a
+  test set from another scanner would need checking.

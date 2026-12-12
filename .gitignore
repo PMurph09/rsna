@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+
+# raw data release and derived artifacts
+rsna-2026-intracranial-aneurysm-detection/
+work/
+cache/
+runs/
+reports/
+archive/
